@@ -10,7 +10,8 @@ Environment variables
 ---------------------
 TELEGRAM_TOKEN        Bot token from @BotFather (a NEW bot, not Wallet Radar's)
 TELEGRAM_CHAT_ID      Your chat id
-COPY_TARGETS          "0xaddress:paddaa,0xaddress:MEPP"
+COPY_TARGETS          Optional starting list "0xaddress:paddaa,0xaddress:MEPP".
+                      Easier: use /add 0xaddress in Telegram.
 COPY_MODE             paper | live
 COPY_BUDGET           Paper mode starting budget in $ (default 100)
 MAX_TRADE_PCT         Max % of the bankroll in one trade (default 10)
@@ -38,6 +39,7 @@ import json
 import logging
 import math
 import os
+import re
 import sys
 import time
 from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal
@@ -45,7 +47,7 @@ from zoneinfo import ZoneInfo
 
 import aiohttp
 from telegram import Update
-from telegram.ext import Application, CommandHandler, ContextTypes
+from telegram.ext import Application, CommandHandler, ContextTypes, filters
 
 # ---------------------------------------------------------------------------
 # Config
@@ -127,7 +129,8 @@ def parse_targets(raw: str) -> dict:
     return targets
 
 
-TARGETS = parse_targets(os.environ.get("COPY_TARGETS", ""))
+ENV_TARGETS = parse_targets(os.environ.get("COPY_TARGETS", ""))
+ADDRESS_RE = re.compile(r"0x[0-9a-fA-F]{40}")
 
 # ---------------------------------------------------------------------------
 # State
@@ -150,6 +153,8 @@ def new_state() -> dict:
         "daily": {"date": "", "spent": 0.0},
         "stats": {},          # wallet -> {copied, skipped, realized}
         "history": [],
+        "targets": {},        # address -> name, managed with /add and /remove
+        "targets_seeded": False,
     }
 
 
@@ -176,6 +181,15 @@ def save_state(state: dict):
 
 
 STATE = load_state()
+
+
+def targets() -> dict:
+    """Wallets being copied. COPY_TARGETS only seeds the list the first time."""
+    if not STATE.get("targets_seeded"):
+        for address, label in ENV_TARGETS.items():
+            STATE["targets"].setdefault(address, label)
+        STATE["targets_seeded"] = True
+    return STATE["targets"]
 
 
 def wallet_stats(wallet: str) -> dict:
@@ -833,14 +847,14 @@ def header(label: str) -> str:
 
 
 async def poll_targets(context: ContextTypes.DEFAULT_TYPE):
-    if STATE["paused"] or not TARGETS or not EXEC.ready:
+    if STATE["paused"] or not targets() or not EXEC.ready:
         return
     now = int(time.time())
     changed = False
 
     async with aiohttp.ClientSession() as session:
         geo = await check_location(session)  # checked once at startup
-        for wallet, label in TARGETS.items():
+        for wallet, label in list(targets().items()):
             if wallet not in STATE["last_seen"]:
                 STATE["last_seen"][wallet] = now  # only copy from now on
                 changed = True
@@ -1071,7 +1085,7 @@ async def build_status() -> str:
         lines.append(f"Today's buys {money(spent_today())} of {money(MAX_DAILY_USD)} · "
                      f"max {money(MAX_TRADE_USD)} per trade")
     lines.append("")
-    for wallet, label in TARGETS.items():
+    for wallet, label in targets().items():
         s = wallet_stats(wallet)
         lines.append(f"{html.escape(label)}: {s['copied']} copied, "
                      f"{s['skipped']} skipped, realized {money(s['realized'], sign=True)}")
@@ -1127,7 +1141,7 @@ async def cmd_resume(update: Update, context: ContextTypes.DEFAULT_TYPE):
     STATE["paused"] = False
     STATE["armed_once"] = True
     now = int(time.time())
-    for wallet in TARGETS:
+    for wallet in targets():
         STATE["last_seen"][wallet] = now  # don't copy what happened while paused
     save_state(STATE)
     if LIVE:
@@ -1152,13 +1166,122 @@ async def cmd_reset(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"{money(COPY_BUDGET)}. Send /reset confirm to do it.")
         return
     global STATE
+    kept = {"targets": targets(), "targets_seeded": True}
     STATE = new_state()
+    STATE.update(kept)
     save_state(STATE)
     await update.message.reply_text(f"🔄 Paper account reset to {money(COPY_BUDGET)}.")
 
 
+def short_address(address: str) -> str:
+    return f"{address[:6]}…{address[-4:]}"
+
+
+async def resolve_name(session, address: str) -> str:
+    """The wallet's Polymarket name (or pseudonym), like Wallet Watch shows."""
+    lookups = [(POSITIONS_URL, {"user": address, "limit": 1}),
+               (ACTIVITY_URL, {"user": address, "limit": 1})]
+    for url, params in lookups:
+        try:
+            body = await get_json(session, url, params)
+        except Exception as e:
+            logger.warning(f"Name lookup failed ({url}): {e}")
+            continue
+        for row in (body.get("data") or []) if isinstance(body, dict) else []:
+            if isinstance(row, dict):
+                name = str(row.get("name") or row.get("pseudonym") or "").strip()
+                if name and not ADDRESS_RE.fullmatch(name):
+                    return name
+    return short_address(address)
+
+
+def find_target(arg: str):
+    """Match /remove's argument to a wallet: list number, name or address."""
+    items = list(targets().items())
+    if arg.isdigit() and 1 <= int(arg) <= len(items):
+        return items[int(arg) - 1][0]
+    for address, label in items:
+        if arg.lower() in (address, label.lower()):
+            return address
+    found = ADDRESS_RE.search(arg)
+    if found and found.group(0).lower() in targets():
+        return found.group(0).lower()
+    return None
+
+
+def targets_list() -> str:
+    if not targets():
+        return "Not copying anyone yet. Send /add followed by a wallet address."
+    lines = ["<b>Copying</b>"]
+    for i, (address, label) in enumerate(targets().items(), 1):
+        holding = sum(1 for p in STATE["positions"].values() if p["wallet"] == address)
+        extra = f" · {holding} open position(s)" if holding else ""
+        lines.append(f"{i}. {html.escape(label)} — <code>{address}</code>{extra}")
+    return "\n".join(lines)
+
+
+async def cmd_add(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    text = " ".join(context.args or [])
+    found = ADDRESS_RE.search(text)
+    if not found:
+        await update.message.reply_text(
+            "Send /add with the wallet address, e.g.\n/add 0x60a9…5a71 (the full "
+            "42-character address). A Polymarket profile link with the address in "
+            "it works too.")
+        return
+    address = found.group(0).lower()
+    if address in targets():
+        await update.message.reply_text(f"Already copying {targets()[address]}.")
+        return
+    custom = text.replace(found.group(0), "").strip()
+    if custom.startswith("http") or "/" in custom:
+        custom = ""  # it was a link, not a name
+    async with aiohttp.ClientSession() as session:
+        name = custom or await resolve_name(session, address)
+    targets()[address] = name
+    STATE["last_seen"][address] = int(time.time())  # copy from now on
+    save_state(STATE)
+    note = "" if name != short_address(address) else \
+        "\n(Couldn't find a Polymarket name, so it's shown by address.)"
+    await update.message.reply_text(
+        f"✅ Now copying <b>{html.escape(name)}</b> (<code>{address}</code>).\n"
+        f"Only their trades from now on are copied.{note}", parse_mode="HTML")
+
+
+async def cmd_remove(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    arg = " ".join(context.args or []).strip()
+    if not arg:
+        await update.message.reply_text(
+            targets_list() + "\n\nSend /remove with the number, e.g. /remove 2",
+            parse_mode="HTML")
+        return
+    address = find_target(arg)
+    if not address:
+        await update.message.reply_text("No match. Send /targets to see the list.")
+        return
+    name = targets().pop(address)
+    STATE["last_seen"].pop(address, None)
+    STATE["pending_buys"] = {k: v for k, v in STATE["pending_buys"].items()
+                             if not k.startswith(address + "|")}
+    save_state(STATE)
+    holding = [p for p in STATE["positions"].values() if p["wallet"] == address]
+    msg = f"🗑 Stopped copying {html.escape(name)}."
+    if holding:
+        msg += (f"\nYou still hold {len(holding)} position(s) copied from them. "
+                "The bot won't mirror their sells any more, but resolved markets "
+                "still pay out. Sell on polymarket.com if you want out sooner.")
+    await update.message.reply_text(msg, parse_mode="HTML")
+
+
+async def cmd_targets(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text(targets_list(), parse_mode="HTML")
+
+
 async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
+        "/add 0x… — start copying a wallet\n"
+        "/remove — stop copying a wallet\n"
+        "/targets — wallets being copied\n"
         "/status — money, P&L, open positions\n"
         "/trades — last 15 copied or skipped trades\n"
         "/pause — stop copying\n"
@@ -1189,7 +1312,7 @@ async def on_startup(app: Application):
             except Exception as e:
                 logger.warning(f"Live value failed: {e}")
 
-    names = ", ".join(TARGETS.values()) or "nobody (set COPY_TARGETS)"
+    names = ", ".join(targets().values()) or "nobody yet. Send /add 0x… to add a wallet"
     lines = [f"{'💸' if LIVE else '📋'} Copy bot started — {MODE} mode",
              f"Watching: {names}",
              f"Server location: {geo['country']} ({geo['status']})"]
@@ -1233,17 +1356,18 @@ async def on_shutdown(app: Application):
 def main():
     if not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
         raise SystemExit("Set TELEGRAM_TOKEN and TELEGRAM_CHAT_ID")
-    if not TARGETS:
-        logger.warning("COPY_TARGETS is empty: nothing to copy")
+
 
     app = (Application.builder().token(TELEGRAM_TOKEN)
            .post_init(on_startup).post_shutdown(on_shutdown).build())
-    app.add_handler(CommandHandler("status", cmd_status))
-    app.add_handler(CommandHandler("trades", cmd_trades))
-    app.add_handler(CommandHandler("pause", cmd_pause))
-    app.add_handler(CommandHandler("resume", cmd_resume))
-    app.add_handler(CommandHandler("reset", cmd_reset))
-    app.add_handler(CommandHandler(["help", "start"], cmd_help))
+    # Only your own chat can command the bot; anyone else is ignored.
+    owner = filters.Chat(chat_id=int(TELEGRAM_CHAT_ID))
+    for names, handler in [
+        ("add", cmd_add), ("remove", cmd_remove), ("targets", cmd_targets),
+        ("status", cmd_status), ("trades", cmd_trades), ("pause", cmd_pause),
+        ("resume", cmd_resume), ("reset", cmd_reset), (["help", "start"], cmd_help),
+    ]:
+        app.add_handler(CommandHandler(names, handler, filters=owner))
 
     jq = app.job_queue
     jq.run_repeating(poll_targets, interval=POLL_SECONDS, first=10)
@@ -1252,7 +1376,7 @@ def main():
         jq.run_repeating(confirm_orders, interval=30, first=30)
     jq.run_daily(daily_summary, time=datetime.time(21, 0, tzinfo=LOCAL_TZ))
 
-    logger.info(f"Copy bot running: {len(TARGETS)} target(s), {MODE} mode")
+    logger.info(f"Copy bot running: {len(targets())} target(s), {MODE} mode")
     app.run_polling(drop_pending_updates=True)
 
 
