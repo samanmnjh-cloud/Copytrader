@@ -23,6 +23,8 @@ SELL_SLIPPAGE_CENTS   Sell down to this many cents below their sell price
                       (default 10)
 MAX_TRADE_AGE_MIN     Ignore trades older than this when first seen (default 15)
 POLL_SECONDS          How often to check the wallets (default 30)
+SAVE_UP_HOURS         How long small buys are saved up per market (default 4)
+SIZE_MULTIPLIER       Starting multiplier (default 3); change it with /multiplier
 DATA_DIR              Folder for state files (point it at a Railway volume)
 
 Live mode only (from a SEPARATE Polymarket account holding only the copy money):
@@ -46,7 +48,7 @@ from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal
 from zoneinfo import ZoneInfo
 
 import aiohttp
-from telegram import Update
+from telegram import BotCommand, Update
 from telegram.ext import Application, CommandHandler, ContextTypes, filters
 
 # ---------------------------------------------------------------------------
@@ -61,6 +63,8 @@ MODE = "LIVE" if LIVE else "PAPER"
 
 COPY_BUDGET = float(os.environ.get("COPY_BUDGET", "100"))
 MAX_TRADE_PCT = float(os.environ.get("MAX_TRADE_PCT", "10"))
+DEFAULT_MULTIPLIER = float(os.environ.get("SIZE_MULTIPLIER", "3"))
+MULTIPLIER_RANGE = (0.1, 20.0)
 MAX_TRADE_USD = float(os.environ.get("MAX_TRADE_USD", "10"))
 MAX_DAILY_USD = float(os.environ.get("MAX_DAILY_USD", "50"))
 MAX_CHASE = float(os.environ.get("MAX_CHASE_CENTS", "3")) / 100
@@ -84,7 +88,9 @@ BOOK_URL = "https://clob.polymarket.com/book"
 GAMMA_MARKETS_URL = "https://gamma-api.polymarket.com/markets"
 GEOBLOCK_URL = "https://polymarket.com/api/geoblock"
 
-PENDING_TTL = 60 * 60          # small buys can build up for 1 hour
+# Copies too small for Polymarket's minimum are saved up per market for
+# this long, and placed once they add up to a valid order.
+PENDING_TTL = int(float(os.environ.get("SAVE_UP_HOURS", "4")) * 3600)
 UNCONFIRMED_TTL = 10 * 60      # how long to wait for a delayed order to show up
 LOOKBACK = 5 * 60              # re-read 5 min of activity to catch late rows
 SEEN_TTL = 3 * 24 * 60 * 60
@@ -155,6 +161,7 @@ def new_state() -> dict:
         "history": [],
         "targets": {},        # address -> name, managed with /add and /remove
         "targets_seeded": False,
+        "multiplier": DEFAULT_MULTIPLIER,  # you bet N x their % (/multiplier)
     }
 
 
@@ -181,6 +188,10 @@ def save_state(state: dict):
 
 
 STATE = load_state()
+
+
+def multiplier() -> float:
+    return float(STATE.get("multiplier") or DEFAULT_MULTIPLIER)
 
 
 def targets() -> dict:
@@ -680,7 +691,7 @@ async def handle_buy(session, wallet, label, row, geo) -> str | None:
     their_pct = min(1.0, their_usd / max(their_value, their_usd))
     cash = await EXEC.cash()
     roll = cash + sum(p["cost"] for p in STATE["positions"].values())
-    want = min(their_pct * roll, roll * MAX_TRADE_PCT / 100)
+    want = min(their_pct * multiplier() * roll, roll * MAX_TRADE_PCT / 100)
 
     pending = STATE["pending_buys"].get(key)
     if pending and time.time() - pending["first_ts"] > PENDING_TTL:
@@ -745,7 +756,8 @@ async def handle_buy(session, wallet, label, row, geo) -> str | None:
     they = (f"They: {saved_up} small buys, last {money(their_usd)} @ {cents(their_price)}"
             if saved_up else
             f"They: {money(their_usd)} @ {cents(their_price)} "
-            f"({their_pct * 100:.1f}% of their portfolio)")
+            f"({their_pct * 100:.2f}% of their portfolio, you "
+            f"{min(their_pct * multiplier(), MAX_TRADE_PCT / 100) * 100:.2f}% at {multiplier():g}×)")
     return (
         f"🟢 <b>BOUGHT</b> {outcome} @ {cents(avg)} · {money(cost)}\n"
         f"<b>{title}</b>\n"
@@ -1084,6 +1096,7 @@ async def build_status() -> str:
     if LIVE:
         lines.append(f"Today's buys {money(spent_today())} of {money(MAX_DAILY_USD)} · "
                      f"max {money(MAX_TRADE_USD)} per trade")
+    lines.append(f"Size: {multiplier():g}× their % (max {MAX_TRADE_PCT:g}% per trade)")
     lines.append("")
     for wallet, label in targets().items():
         s = wallet_stats(wallet)
@@ -1166,7 +1179,7 @@ async def cmd_reset(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"{money(COPY_BUDGET)}. Send /reset confirm to do it.")
         return
     global STATE
-    kept = {"targets": targets(), "targets_seeded": True}
+    kept = {"targets": targets(), "targets_seeded": True, "multiplier": multiplier()}
     STATE = new_state()
     STATE.update(kept)
     save_state(STATE)
@@ -1273,20 +1286,62 @@ async def cmd_remove(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(msg, parse_mode="HTML")
 
 
+def multiplier_example(m: float) -> str:
+    their = 0.01  # a bet of 1% of their portfolio
+    yours = min(their * m, MAX_TRADE_PCT / 100)
+    return (f"A bet of 1% of their portfolio becomes {yours * 100:.1f}% of yours "
+            f"(about {money(yours * COPY_BUDGET)} per {money(COPY_BUDGET)}).")
+
+
+async def cmd_multiplier(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    lo, hi = MULTIPLIER_RANGE
+    if not context.args:
+        await update.message.reply_text(
+            f"Multiplier is {multiplier():g}×. {multiplier_example(multiplier())}\n"
+            f"Change it with e.g. /multiplier 3 (between {lo:g} and {hi:g}).")
+        return
+    try:
+        value = float(context.args[0].replace("x", "").replace("×", "").replace(",", "."))
+    except ValueError:
+        value = -1
+    if not lo <= value <= hi:
+        await update.message.reply_text(f"Send a number between {lo:g} and {hi:g}, e.g. /multiplier 3")
+        return
+    old = multiplier()
+    STATE["multiplier"] = value
+    save_state(STATE)
+    await update.message.reply_text(
+        f"✅ Multiplier {old:g}× → {value:g}×. {multiplier_example(value)}\n"
+        f"Every trade is still capped at {MAX_TRADE_PCT:g}% of your money"
+        + (f", {money(MAX_TRADE_USD)} per trade and {money(MAX_DAILY_USD)} per day." if LIVE else "."))
+
+
 async def cmd_targets(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(targets_list(), parse_mode="HTML")
 
 
+def command_list() -> list[tuple[str, str]]:
+    """Every command with a short description: used by /commands and the / menu."""
+    cmds = [
+        ("commands", "list all commands"),
+        ("status", "money, P&L, open positions"),
+        ("trades", "last 15 copied or skipped trades"),
+        ("add", "start copying a wallet: /add 0x…"),
+        ("remove", "stop copying a wallet"),
+        ("targets", "wallets being copied"),
+        ("multiplier", "bet N× their %: /multiplier 3"),
+        ("pause", "stop copying"),
+        ("resume", "start copying again"),
+    ]
+    if not LIVE:
+        cmds.append(("reset", "wipe paper results and start over"))
+    return cmds
+
+
 async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text(
-        "/add 0x… — start copying a wallet\n"
-        "/remove — stop copying a wallet\n"
-        "/targets — wallets being copied\n"
-        "/status — money, P&L, open positions\n"
-        "/trades — last 15 copied or skipped trades\n"
-        "/pause — stop copying\n"
-        "/resume — start copying again\n"
-        + ("" if LIVE else "/reset — wipe paper results and start over"))
+    lines = [f"<b>Copytrader commands</b> ({MODE.lower()} mode)", ""]
+    lines += [f"/{name} — {html.escape(desc)}" for name, desc in command_list()]
+    await update.message.reply_text("\n".join(lines), parse_mode="HTML")
 
 
 async def daily_summary(context: ContextTypes.DEFAULT_TYPE):
@@ -1327,6 +1382,7 @@ async def on_startup(app: Application):
                 STATE["start_budget"] = round(cash + wallet_value, 2)
             lines += [f"Wallet: {EXEC.wallet}",
                       f"Cash {money(cash)} · positions {money(wallet_value)}",
+                      f"Size: {multiplier():g}× their % of portfolio",
                       f"Limits: {MAX_TRADE_PCT:g}% of bankroll and {money(MAX_TRADE_USD)} "
                       f"per trade, {money(MAX_DAILY_USD)} per day, skip if the price "
                       f"is {MAX_CHASE * 100:g}¢+ worse than theirs"]
@@ -1336,13 +1392,19 @@ async def on_startup(app: Application):
                          if STATE["paused"] else "\n▶️ Copying.")
         lines += [f"• {n}" for n in notes]
     else:
-        lines.append(f"Budget: {money(STATE['cash'])} cash · max {MAX_TRADE_PCT:g}% per trade")
+        lines.append(f"Budget: {money(STATE['cash'])} cash · {multiplier():g}× their % · "
+                     f"max {MAX_TRADE_PCT:g}% per trade")
 
     if geo["status"] != "allowed":
         lines.append("\n⚠️ Polymarket doesn't allow opening positions from this "
                      "server's location. Move the service to Railway's Amsterdam "
                      "region (EU West). Buys will be skipped until then.")
     save_state(STATE)
+    try:
+        # Fills Telegram's "/" menu, so commands show up as you type.
+        await app.bot.set_my_commands([BotCommand(n, d) for n, d in command_list()])
+    except Exception as e:
+        logger.warning(f"Couldn't set the command menu: {e}")
     try:
         await app.bot.send_message(chat_id=TELEGRAM_CHAT_ID, text="\n".join(lines))
     except Exception as e:
@@ -1364,8 +1426,9 @@ def main():
     owner = filters.Chat(chat_id=int(TELEGRAM_CHAT_ID))
     for names, handler in [
         ("add", cmd_add), ("remove", cmd_remove), ("targets", cmd_targets),
+        ("multiplier", cmd_multiplier),
         ("status", cmd_status), ("trades", cmd_trades), ("pause", cmd_pause),
-        ("resume", cmd_resume), ("reset", cmd_reset), (["help", "start"], cmd_help),
+        ("resume", cmd_resume), ("reset", cmd_reset), (["commands", "help", "start"], cmd_help),
     ]:
         app.add_handler(CommandHandler(names, handler, filters=owner))
 
