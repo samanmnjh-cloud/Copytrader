@@ -17,8 +17,9 @@ COPY_BUDGET           Paper mode starting budget in $ (default 100)
 MAX_TRADE_PCT         Max % of the bankroll in one trade (default 10)
 MAX_TRADE_USD         Live: hard cap per trade in $ (default 10)
 MAX_DAILY_USD         Live: max $ of buys per day (default 50)
-MAX_CHASE_CENTS       Skip a buy if the best price is this many cents above
-                      what they paid (default 3)
+MAX_CHASE_CENTS       Starting price-move limit: skip a buy if the best price
+                      is this many cents above what they paid (default 6).
+                      Change it with /chase
 SELL_SLIPPAGE_CENTS   Sell down to this many cents below their sell price
                       (default 10)
 MAX_TRADE_AGE_MIN     Ignore trades older than this when first seen (default 15)
@@ -67,7 +68,8 @@ DEFAULT_MULTIPLIER = float(os.environ.get("SIZE_MULTIPLIER", "3"))
 MULTIPLIER_RANGE = (0.1, 20.0)
 MAX_TRADE_USD = float(os.environ.get("MAX_TRADE_USD", "10"))
 MAX_DAILY_USD = float(os.environ.get("MAX_DAILY_USD", "50"))
-MAX_CHASE = float(os.environ.get("MAX_CHASE_CENTS", "3")) / 100
+DEFAULT_CHASE_CENTS = float(os.environ.get("MAX_CHASE_CENTS", "6"))
+CHASE_RANGE = (0.0, 30.0)
 SELL_SLIPPAGE = float(os.environ.get("SELL_SLIPPAGE_CENTS", "10")) / 100
 MAX_TRADE_AGE = int(float(os.environ.get("MAX_TRADE_AGE_MIN", "15")) * 60)
 POLL_SECONDS = int(os.environ.get("POLL_SECONDS", "30"))
@@ -140,6 +142,12 @@ def parse_targets(raw: str) -> dict:
     return targets
 
 
+# Always copied unless you /remove them. A fresh deploy with no saved data
+# starts with these, so they never need adding by hand.
+DEFAULT_TARGETS = {
+    "0x60a92c8620846d81f5ea17b0564e0d4b7c545a71": "paddaa",
+    "0x6d9fc316c3b8377060a44b852ba664adbfd59790": "MEPP",
+}
 ENV_TARGETS = parse_targets(os.environ.get("COPY_TARGETS", ""))
 ADDRESS_RE = re.compile(r"0x[0-9a-fA-F]{40}")
 
@@ -167,6 +175,8 @@ def new_state() -> dict:
         "targets": {},        # address -> name, managed with /add and /remove
         "targets_seeded": False,
         "multiplier": DEFAULT_MULTIPLIER,  # you bet N x their % (/multiplier)
+        "chase_cents": DEFAULT_CHASE_CENTS,  # price-move limit (/chase)
+        "removed_defaults": [],  # built-in wallets you took off with /remove
     }
 
 
@@ -199,8 +209,18 @@ def multiplier() -> float:
     return float(STATE.get("multiplier") or DEFAULT_MULTIPLIER)
 
 
+def chase() -> float:
+    """Price-move limit in dollars (6c -> 0.06)."""
+    value = STATE.get("chase_cents")
+    return float(DEFAULT_CHASE_CENTS if value is None else value) / 100
+
+
 def targets() -> dict:
-    """Wallets being copied. COPY_TARGETS only seeds the list the first time."""
+    """Wallets being copied: the built-in ones (unless removed) plus /add-ed."""
+    removed = set(STATE.get("removed_defaults") or [])
+    for address, label in DEFAULT_TARGETS.items():
+        if address not in removed:
+            STATE["targets"].setdefault(address, label)
     if not STATE.get("targets_seeded"):
         for address, label in ENV_TARGETS.items():
             STATE["targets"].setdefault(address, label)
@@ -721,7 +741,7 @@ async def handle_buy(session, wallet, label, row, geo) -> str | None:
     if not book["asks"]:
         return skip("nobody selling")
     best_ask = book["asks"][0][0]
-    max_price = min(0.99, their_price + MAX_CHASE)
+    max_price = min(0.99, their_price + chase())
     if best_ask > max_price + 1e-9:
         return skip(f"price moved {cents(their_price)} → {cents(best_ask)}")
 
@@ -1106,7 +1126,8 @@ async def build_status() -> str:
     if LIVE:
         lines.append(f"Today's buys {money(spent_today())} of {money(MAX_DAILY_USD)} · "
                      f"max {money(MAX_TRADE_USD)} per trade")
-    lines.append(f"Size: {multiplier():g}× their % (max {MAX_TRADE_PCT:g}% per trade)")
+    lines.append(f"Size: {multiplier():g}× their % (max {MAX_TRADE_PCT:g}% per trade) · "
+                 f"skip buys {chase() * 100:g}¢+ worse than theirs")
     lines.append("")
     for wallet, label in targets().items():
         s = wallet_stats(wallet)
@@ -1189,7 +1210,9 @@ async def cmd_reset(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"{money(COPY_BUDGET)}. Send /reset confirm to do it.")
         return
     global STATE
-    kept = {"targets": targets(), "targets_seeded": True, "multiplier": multiplier()}
+    kept = {"targets": targets(), "targets_seeded": True, "multiplier": multiplier(),
+            "chase_cents": chase() * 100,
+            "removed_defaults": STATE.get("removed_defaults") or []}
     STATE = new_state()
     STATE.update(kept)
     save_state(STATE)
@@ -1262,6 +1285,8 @@ async def cmd_add(update: Update, context: ContextTypes.DEFAULT_TYPE):
     async with aiohttp.ClientSession() as session:
         name = custom or await resolve_name(session, address)
     targets()[address] = name
+    if address in (STATE.get("removed_defaults") or []):
+        STATE["removed_defaults"].remove(address)
     STATE["last_seen"][address] = int(time.time())  # copy from now on
     save_state(STATE)
     note = "" if name != short_address(address) else \
@@ -1283,6 +1308,8 @@ async def cmd_remove(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("No match. Send /targets to see the list.")
         return
     name = targets().pop(address)
+    if address in DEFAULT_TARGETS:
+        STATE.setdefault("removed_defaults", []).append(address)
     STATE["last_seen"].pop(address, None)
     STATE["pending_buys"] = {k: v for k, v in STATE["pending_buys"].items()
                              if not k.startswith(address + "|")}
@@ -1326,6 +1353,29 @@ async def cmd_multiplier(update: Update, context: ContextTypes.DEFAULT_TYPE):
         + (f", {money(MAX_TRADE_USD)} per trade and {money(MAX_DAILY_USD)} per day." if LIVE else "."))
 
 
+async def cmd_chase(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    lo, hi = CHASE_RANGE
+    if not context.args:
+        await update.message.reply_text(
+            f"Price-move limit is {chase() * 100:g}¢: a buy is skipped if the best "
+            f"price is more than {chase() * 100:g}¢ above what they paid.\n"
+            f"Change it with e.g. /chase 6 (between {lo:g} and {hi:g}).")
+        return
+    try:
+        value = float(context.args[0].lower().rstrip("c¢").replace(",", "."))
+    except ValueError:
+        value = -1
+    if not lo <= value <= hi:
+        await update.message.reply_text(f"Send a number of cents between {lo:g} and {hi:g}, e.g. /chase 6")
+        return
+    old = chase() * 100
+    STATE["chase_cents"] = value
+    save_state(STATE)
+    await update.message.reply_text(
+        f"✅ Price-move limit {old:g}¢ → {value:g}¢. If they buy at 50¢, the bot "
+        f"copies up to {min(99, 50 + value):g}¢ and skips above that.")
+
+
 async def cmd_targets(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(targets_list(), parse_mode="HTML")
 
@@ -1340,6 +1390,7 @@ def command_list() -> list[tuple[str, str]]:
         ("remove", "stop copying a wallet"),
         ("targets", "wallets being copied"),
         ("multiplier", "bet N× their %: /multiplier 3"),
+        ("chase", "skip buys this many ¢ worse: /chase 6"),
         ("pause", "stop copying"),
         ("resume", "start copying again"),
     ]
@@ -1395,7 +1446,7 @@ async def on_startup(app: Application):
                       f"Size: {multiplier():g}× their % of portfolio",
                       f"Limits: {MAX_TRADE_PCT:g}% of bankroll and {money(MAX_TRADE_USD)} "
                       f"per trade, {money(MAX_DAILY_USD)} per day, skip if the price "
-                      f"is {MAX_CHASE * 100:g}¢+ worse than theirs"]
+                      f"is more than {chase() * 100:g}¢ worse than theirs"]
             if not STATE["armed_once"]:
                 STATE["paused"] = True
             lines.append("\n⏸ Paused. Send /resume to start copying with real money."
@@ -1436,7 +1487,7 @@ def main():
     owner = filters.Chat(chat_id=int(TELEGRAM_CHAT_ID))
     for names, handler in [
         ("add", cmd_add), ("remove", cmd_remove), ("targets", cmd_targets),
-        ("multiplier", cmd_multiplier),
+        ("multiplier", cmd_multiplier), ("chase", cmd_chase),
         ("status", cmd_status), ("trades", cmd_trades), ("pause", cmd_pause),
         ("resume", cmd_resume), ("reset", cmd_reset), (["commands", "help", "start"], cmd_help),
     ]:
