@@ -105,6 +105,11 @@ CLOSE_ONLY = {
     "SS", "SD", "TW", "TH", "GB", "US", "UM", "VE", "YE", "ZW",
 }
 CLOSE_ONLY_REGIONS = {"CA-BC", "CA-ON", "CA-AB", "CA-QC"}
+# "Close-only on the Polymarket frontend; the API itself is not restricted."
+# Polymarket's location check can still say blocked=true here because of the
+# website rule, so these countries are treated as allowed for API orders.
+# (Malta is frontend-only for sports alone, so it is left out.)
+API_ALLOWED = {"IE", "JP", "NL", "KR"}
 
 REJECT_REASONS = {
     "not_enough_balance": "not enough cash in the copy wallet",
@@ -362,12 +367,17 @@ async def check_location(session) -> dict:
         country = str(body.get("country") or "").upper()
         region = str(body.get("region") or "").upper()
         full_region = f"{country}-{region}" if region else ""
-        if body.get("blocked"):
-            status = "blocked"
-        elif country in CLOSE_ONLY or full_region in CLOSE_ONLY_REGIONS:
+        # Polymarket's published tiers decide; its blocked flag only fills in
+        # for countries those tiers don't cover.
+        if country in CLOSE_ONLY or full_region in CLOSE_ONLY_REGIONS:
             status = "close-only"
+        elif country in API_ALLOWED:
+            status = "allowed"
+        elif body.get("blocked"):
+            status = "blocked"
         else:
             status = "allowed"
+        logger.info(f"Location check: {body} -> {status}")
         info = {"country": country, "region": region, "status": status}
     except Exception as e:
         logger.warning(f"Geoblock check failed: {e}")
