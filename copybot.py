@@ -732,10 +732,22 @@ async def handle_buy(session, wallet, label, row, geo) -> str | None:
     if LIVE:
         limits += [MAX_TRADE_USD, MAX_DAILY_USD - spent_today()]
     usd = min([usd] + limits)
+
+    def save_up():
+        # Too small to place yet: save it up until it reaches the minimum.
+        STATE["pending_buys"][key] = {
+            "usd": usd,
+            "count": (pending.get("count", 1) if pending else 0) + 1,
+            "first_ts": pending["first_ts"] if pending else int(time.time()),
+        }
+        return None
+
     if LIVE and MAX_DAILY_USD - spent_today() < 1:
         return skip(f"daily limit of {money(MAX_DAILY_USD)} reached")
+    if cash < 1.0:
+        return skip(f"only {money(cash)} cash left" if LIVE else "no pretend cash left")
     if usd < 0.01:
-        return skip("no cash left" if LIVE else "no pretend cash left")
+        return save_up()  # a fraction of a cent: just add it to the savings
 
     book = await fetch_book(session, token)
     if not book["asks"]:
@@ -747,13 +759,7 @@ async def handle_buy(session, wallet, label, row, geo) -> str | None:
 
     est_shares, _ = walk_asks(book["asks"], usd, max_price)
     if est_shares < book["min_shares"] or usd < 1.0:
-        # Too small to place yet: save it up until it reaches the minimum.
-        STATE["pending_buys"][key] = {
-            "usd": usd,
-            "count": (pending.get("count", 1) if pending else 0) + 1,
-            "first_ts": pending["first_ts"] if pending else int(time.time()),
-        }
-        return None
+        return save_up()
 
     saved_up = (pending.get("count", 1) + 1) if pending else 0
     STATE["pending_buys"].pop(key, None)
