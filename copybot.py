@@ -563,6 +563,7 @@ class LiveExecutor:
         self._cash = (0.0, 0.0)  # balance changed: re-read next time
         if not getattr(resp, "ok", False):
             code = getattr(resp, "code", "unknown")
+            logger.warning(f"Order rejected: {code} {getattr(resp, 'message', '')}")
             return {"status": "rejected",
                     "reason": REJECT_REASONS.get(code, getattr(resp, "message", code))}
         if resp.status == "matched":
@@ -576,6 +577,31 @@ class LiveExecutor:
                     "order_id": resp.order_id}
         return {"status": "delayed", "order_id": resp.order_id}
 
+    def _error(self, e: Exception, side: str) -> dict:
+        """Turn an SDK exception into a result.
+
+        Most SDK errors mean the order was refused before or by Polymarket,
+        so nothing happened. Only network-type failures leave it unknown
+        whether the order went through; those get checked against the wallet.
+        """
+        import polymarket as pm
+        name = type(e).__name__
+        detail = str(e).strip()[:200] or name
+        logger.warning(f"{side} order error {name}: {detail}")
+        side_word = "buyers" if side == "SELL" else "sellers"
+        if isinstance(e, pm.InsufficientLiquidityError):
+            return {"status": "rejected", "reason": f"not enough {side_word} within the price limit"}
+        if isinstance(e, pm.InsufficientAllowanceError):
+            return {"status": "rejected",
+                    "reason": "trading permission missing for this market (approvals). Restart the bot to re-check them"}
+        if isinstance(e, pm.RateLimitError):
+            return {"status": "rejected", "reason": "Polymarket rate limit, try again shortly"}
+        if isinstance(e, (pm.UserInputError, pm.SigningError, pm.RequestRejectedError)):
+            return {"status": "rejected", "reason": f"Polymarket refused the order: {detail}"}
+        # TransportError, TimeoutError, UnexpectedResponseError, anything else:
+        # the order may have reached Polymarket, so confirm against the wallet.
+        return {"status": "uncertain", "reason": f"{name}: {detail}"}
+
     async def buy(self, session, token, usd, max_price, book) -> dict:
         amount = math.floor(usd * 100) / 100
         try:
@@ -583,8 +609,7 @@ class LiveExecutor:
                 asset_id=token, side="BUY", amount=f"{amount:.2f}",
                 max_price=floor_tick(max_price, book["tick"]), order_type="FAK")
         except Exception as e:
-            # Unknown outcome: it may or may not have gone through.
-            return {"status": "uncertain", "reason": str(e)[:160]}
+            return self._error(e, "BUY")
         return self._result(resp)
 
     async def sell(self, session, token, shares, min_price, book) -> dict:
@@ -594,7 +619,7 @@ class LiveExecutor:
                 asset_id=token, side="SELL", shares=f"{qty:.2f}",
                 min_price=ceil_tick(min_price, book["tick"]), order_type="FAK")
         except Exception as e:
-            return {"status": "uncertain", "reason": str(e)[:160]}
+            return self._error(e, "SELL")
         return self._result(resp)
 
     async def held(self, session, condition_id, token) -> float | None:
@@ -825,11 +850,12 @@ async def handle_sell(session, wallet, label, row) -> str | None:
     frac = 1.0 if before <= 0 or remaining < 0.01 else their_shares / before
     full_exit = frac >= 0.95
 
-    # Never try to sell more than the wallet really holds.
-    # (Skipped right after a buy: Polymarket's position feed can lag a little.)
-    actual = None
-    if time.time() - pos.get("updated", 0) > 120:
-        actual = await EXEC.held(session, pos["condition_id"], token)
+    # Never try to sell more than the wallet really holds. Right after a buy
+    # Polymarket's position feed can lag, so a zero there is only trusted
+    # once the position is a couple of minutes old.
+    actual = await EXEC.held(session, pos["condition_id"], token)
+    if actual is not None and actual <= 0.01 and time.time() - pos.get("updated", 0) < 120:
+        actual = None
     if actual is not None and actual < pos["shares"] - 0.01:
         pos["shares"] = round(max(actual, 0.0), 2)
         if pos["shares"] < 0.01:
@@ -850,7 +876,17 @@ async def handle_sell(session, wallet, label, row) -> str | None:
         return None
 
     min_price = max(0.001, their_price - SELL_SLIPPAGE)
-    fill = await EXEC.sell(session, token, want, min_price, book)
+    # Only offer what buyers within the price floor will actually take.
+    requested = want
+    takeable, _ = walk_bids(book["bids"], want, min_price)
+    if takeable >= want - 0.01:
+        fill = await EXEC.sell(session, token, want, min_price, book)
+    elif takeable >= book["min_shares"]:
+        want = math.floor(takeable * 100) / 100   # sell what buyers will take
+        fill = await EXEC.sell(session, token, want, min_price, book)
+    else:
+        fill = {"status": "rejected",
+                "reason": f"not enough buyers at {cents(min_price)} or better"}
 
     if fill["status"] == "rejected":
         stats["skipped"] += 1
@@ -858,17 +894,20 @@ async def handle_sell(session, wallet, label, row) -> str | None:
         add_history({"ts": int(time.time()), "wallet": label, "kind": "skip",
                      "side": "SELL", "title": pos["title"],
                      "outcome": pos["outcome"], "reason": fill["reason"]})
-        return (f"⚠️ <b>COULDN'T SELL</b> {outcome} — best bid "
-                f"{cents(best_bid)}, they sold at {cents(their_price)}. "
-                f"Still holding.\n{title}")
+        return (f"⚠️ <b>COULDN'T SELL</b> {outcome} — {html.escape(fill['reason'])}. "
+                f"Best bid {cents(best_bid)}, they sold at {cents(their_price)}, "
+                f"floor {cents(min_price)}. Still holding; it'll try again on their "
+                f"next sell, or sell it yourself on polymarket.com.\n{title}")
     if fill["status"] in ("delayed", "uncertain"):
         STATE["unconfirmed"][token] = {
             "side": "SELL", "key": key, "wallet": wallet, "label": label,
             "price": min_price, "ts": int(time.time()),
             "before": pos["shares"],
         }
+        note = ("Polymarket delayed the match" if fill["status"] == "delayed"
+                else f"no clear answer ({html.escape(fill.get('reason', ''))})")
         return (f"⏳ <b>SELL SENT</b> {outcome} · {want:g} sh @ ≥{cents(min_price)}\n"
-                f"<b>{title}</b>\nChecking the wallet to confirm.")
+                f"<b>{title}</b>\n{note}. Checking the wallet to confirm.")
 
     sold, proceeds = fill["shares"], fill["usd"]
     pnl, closed = take_from_position(key, sold, proceeds)
@@ -877,8 +916,15 @@ async def handle_sell(session, wallet, label, row) -> str | None:
                  "shares": sold, "price": proceeds / sold, "usd": proceeds,
                  "pnl": pnl})
 
-    emoji, verb = ("🏁", "EXITED") if closed else ("🔴", f"SOLD {frac * 100:.0f}%")
-    partial = "" if sold >= want - 0.01 else f" (only {sold:g} of {want:g} filled)"
+    if closed:
+        emoji, verb = "🏁", "EXITED"
+    elif sold < requested - 0.01:
+        emoji, verb = "🔴", f"SOLD {sold:g} sh (they sold {frac * 100:.0f}%)"
+    else:
+        emoji, verb = "🔴", f"SOLD {frac * 100:.0f}%"
+    partial = ("" if sold >= requested - 0.01 else
+               f"\nOnly {sold:g} of {requested:g} shares sold: not enough buyers at "
+               f"{cents(min_price)} or better. The rest is still held")
     if closed and dust_exit:
         partial += (f"\nThey sold {frac * 100:.0f}%; what was left would be below "
                     "the minimum order, so all of it went")
@@ -996,8 +1042,10 @@ async def confirm_orders(context: ContextTypes.DEFAULT_TYPE):
                 STATE["unconfirmed"].pop(token, None)
             elif now - u["ts"] > UNCONFIRMED_TTL:
                 what = "buy" if u["side"] == "BUY" else "sell"
-                lines.append(f"⚠️ The {what} in {outcome} never showed up in the wallet "
-                             f"after 10 minutes. Treating it as not filled.\n{title}")
+                lines.append(f"⚠️ The {what} in {outcome} didn't go through: nothing "
+                             f"changed in the wallet after 10 minutes. "
+                             + ("It'll try again on their next sell." if what == "sell" else "")
+                             + f"\n{title}")
                 STATE["unconfirmed"].pop(token, None)
     if lines:
         save_state(STATE)
